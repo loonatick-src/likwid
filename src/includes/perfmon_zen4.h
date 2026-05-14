@@ -43,33 +43,51 @@ static int perfmon_numArchEventsZen4 = NUM_ARCH_EVENTS_ZEN4;
 int zen4_init_counter_map(int num_in_counters, RegisterMap * in_counters, int* num_out_counters, RegisterMap ** out_counters) {
     unsigned eax = 0x80000022, ebx = 0x0, ecx = 0x0, edx = 0x0;
     CPUID(eax, ebx, ecx, edx);
+    int perfmon_v2 = eax & 0x1;
+    int df_count = (ebx >> 10) & 0x3F;
     int umc_count = (ebx >> 16) & 0xFF;
     int umc_units = bitMask_popcount(ecx);
-    DEBUG_PRINT(DEBUGLEV_DEVELOP, "Creating runtime counter map for AMD Zen4 with %d UMC units", umc_units);
-    if ((umc_count == 0) || (umc_units == 0)) {
-        RegisterMap * out = malloc(num_in_counters * sizeof(RegisterMap));
-        if (!out) {
-            return -ENOMEM;
-        }
-        memcpy(out, in_counters, num_in_counters * sizeof(RegisterMap));
-        *num_out_counters = num_in_counters;
-        *out_counters = out;
-    } else {
-        int umc_pmcs = umc_count/umc_units;
-        int outcount = 0;
-        
-        RegisterMap * out = malloc((num_in_counters + umc_count) * sizeof(RegisterMap));
-        if (!out) {
-            return -ENOMEM;
-        }
-        memcpy(out, in_counters, num_in_counters * sizeof(RegisterMap));
+    DEBUG_PRINT(DEBUGLEV_DEVELOP, "Creating runtime counter map for AMD Zen4 with %d DF PMCs and %d UMC units", df_count, umc_units);
 
+    /* If PerfMonV2 is not advertised, keep the static map's DF counters
+     * unchanged (df_count from CPUID would be 0 and unreliable).
+     * Some Zen4 APUs (e.g. Ryzen 7 255 Phoenix) only have 4 DF PMCs even
+     * though the static map exposes 16, so we drop the surplus DFC entries
+     * to avoid MSR read failures on the non-existent registers.
+     * TODO(upstream): apply the same filter to Zen4c (perfmon_zen4c.h) and
+     * Zen5 (perfmon_zen5.h), which have analogous _init_counter_map funcs. */
+    int df_keep = (perfmon_v2 && df_count > 0) ? df_count : -1;
+
+    int umc_pmcs = (umc_count > 0 && umc_units > 0) ? umc_count / umc_units : 0;
+    int umc_total = umc_pmcs * umc_units;
+
+    RegisterMap * out = malloc((num_in_counters + umc_total) * sizeof(RegisterMap));
+    if (!out) {
+        return -ENOMEM;
+    }
+
+    int outcount = 0;
+    int df_seen = 0;
+    for (int i = 0; i < num_in_counters; i++) {
+        if (in_counters[i].type == MBOX0) {
+            if (df_keep >= 0 && df_seen >= df_keep) {
+                df_seen++;
+                continue;
+            }
+            df_seen++;
+        }
+        out[outcount] = in_counters[i];
+        out[outcount].index = outcount;
+        outcount++;
+    }
+
+    if (umc_total > 0) {
         int umcoff = 0;
         for (int i = 0; i < umc_units; i++) {
             RegisterType unit_type = BBOX0+i;
             for (int j = 0; j < umc_pmcs; j++) {
-                RegisterMap* out_umc = &out[num_in_counters+umcoff];
-                out_umc->index = num_in_counters+umcoff;
+                RegisterMap* out_umc = &out[outcount];
+                out_umc->index = outcount;
                 out_umc->type = unit_type;
                 snprintf(out_umc->key, 127, "UMC%dC%d", i, j);
                 out_umc->configRegister = MSR_AMD19_UMC_PERFEVTSEL0 + umcoff;
@@ -78,12 +96,13 @@ int zen4_init_counter_map(int num_in_counters, RegisterMap * in_counters, int* n
                 out_umc->device = MSR_DEV;
                 out_umc->optionMask = ZEN4_VALID_OPTIONS_UMC;
                 umcoff++;
+                outcount++;
             }
         }
-        *num_out_counters = num_in_counters + umcoff;
-        *out_counters = out;
     }
 
+    *num_out_counters = outcount;
+    *out_counters = out;
     return 0;
 }
 
